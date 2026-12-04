@@ -15,6 +15,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import anyio
+
 from app.config import (
     ACP_DEFAULT_MODEL_ID,
     REPOSITORY_ROOT,
@@ -123,9 +125,11 @@ class AcpProvider:
         return self._next_id
 
     async def close(self) -> None:
-        process, self._process = self._process, None
+        process = self._process
         if process is not None:
-            await self._stop_tree(process)
+            with anyio.CancelScope(shield=True):
+                await self._stop_tree(process)
+                self._process = None
 
     async def _connection(
         self, command: tuple[str, ...], workspace: Path
@@ -154,13 +158,16 @@ class AcpProvider:
         try:
             async with _ACP_SLOT:
                 async with asyncio.timeout(self._settings.timeout_seconds):
-                    async for chunk in self._translate(
-                        text=text,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        options=options,
-                    ):
-                        yield chunk
+                    async with contextlib.aclosing(
+                        self._translate(
+                            text=text,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            options=options,
+                        )
+                    ) as stream:
+                        async for chunk in stream:
+                            yield chunk
         except TimeoutError as error:
             raise TranslationProviderError(
                 f"ACP agent did not finish within {self._settings.timeout_seconds} seconds."
@@ -619,6 +626,10 @@ class AcpProvider:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
+        if process.stdin is not None:
+            process.stdin.close()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                await process.stdin.wait_closed()
         stderr_task = self._stderr_tasks.pop(process, None)
         if stderr_task is not None:
             with contextlib.suppress(asyncio.CancelledError):

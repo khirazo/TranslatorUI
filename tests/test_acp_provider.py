@@ -1,13 +1,16 @@
 import asyncio
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
+import anyio
 import pytest
-from app.config import ProviderSettings, TranslationOptions
+from app.config import ProviderSettings, Settings, TranslationOptions
 from app.providers.acp import AcpManager, AcpProvider
 from app.providers.base import TranslationProviderError
+from starlette.responses import StreamingResponse
 
 FAKE_AGENT = """
 import json
@@ -104,6 +107,34 @@ sys.stderr.flush()
 raise SystemExit(23)
 """
 
+RESTART_AGENT = """
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+marker = Path(sys.argv[1])
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        result = {"sessionId": "test"}
+    elif method == "session/prompt":
+        if not marker.exists():
+            marker.write_text(str(os.getpid()), encoding="utf-8")
+            time.sleep(60)
+        print(json.dumps({"method": "session/update", "params": {"sessionId": "test",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {
+                "type": "text", "text": str(os.getpid())}}}}), flush=True)
+        result = {"stopReason": "end_turn"}
+    else:
+        continue
+    print(json.dumps({"id": message["id"], "result": result}), flush=True)
+"""
+
 
 def write_agent(tmp_path: Path, source: str) -> tuple[str, str]:
     agent = tmp_path / "fake_acp_agent.py"
@@ -115,6 +146,234 @@ def settings_for(command: tuple[str, ...], timeout_seconds: int = 10) -> Provide
     return ProviderSettings(
         id="acp", name="Test ACP", kind="acp", command=command, timeout_seconds=timeout_seconds
     )
+
+
+async def collect_managed(manager: AcpManager, settings: ProviderSettings) -> str:
+    options = TranslationOptions(model_id="agent-default", translation_profile="generic")
+    return "".join(
+        [
+            chunk
+            async for chunk in manager.translate(
+                settings, text="hello", source_lang="en", target_lang="ja", options=options
+            )
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel", "timeout"])
+async def test_manager_recovers_after_interruption(tmp_path, interruption) -> None:
+    marker = tmp_path / "started"
+    settings = settings_for((*write_agent(tmp_path, RESTART_AGENT), str(marker)), 1)
+    manager = AcpManager()
+    pending = asyncio.create_task(collect_managed(manager, settings))
+    try:
+        async with asyncio.timeout(5):
+            while not marker.exists():
+                await asyncio.sleep(0.02)
+        assert manager._provider is not None
+        old_process = manager._provider._process
+        assert old_process is not None
+        if interruption == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            with pytest.raises(TranslationProviderError, match="within 1 seconds"):
+                await pending
+        assert old_process.returncode is not None
+        assert old_process.stdin is not None and old_process.stdin.is_closing()
+        result = await collect_managed(manager, settings)
+        assert manager._provider._process is not old_process
+        assert manager._provider._process is not None
+        assert result.isdecimal()
+        assert result != marker.read_text(encoding="utf-8")
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_cleanup_survives_anyio_cancellation_scope(tmp_path) -> None:
+    marker = tmp_path / "started"
+    settings = settings_for((*write_agent(tmp_path, RESTART_AGENT), str(marker)), 30)
+    manager = AcpManager()
+    old_process = None
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(collect_managed, manager, settings)
+            with anyio.fail_after(5):
+                while not marker.exists():
+                    await anyio.sleep(0.02)
+            assert manager._provider is not None
+            old_process = manager._provider._process
+            assert old_process is not None
+            group.cancel_scope.cancel()
+        assert old_process.returncode is not None
+        assert (await collect_managed(manager, settings)).isdecimal()
+    finally:
+        await manager.close()
+        if old_process is not None and old_process.returncode is None:
+            await AcpProvider(settings)._stop_tree(old_process)
+
+
+@pytest.mark.asyncio
+async def test_http_disconnect_stops_agent_before_streaming_response_returns(tmp_path) -> None:
+    marker = tmp_path / "started"
+    settings = settings_for((*write_agent(tmp_path, RESTART_AGENT), str(marker)), 30)
+    manager = AcpManager()
+    options = TranslationOptions(model_id="agent-default", translation_profile="generic")
+    stream = manager.translate(
+        settings, text="hello", source_lang="en", target_lang="ja", options=options
+    )
+    response = StreamingResponse(stream)
+    process = None
+
+    async def receive():
+        nonlocal process
+        with anyio.fail_after(5):
+            while not marker.exists():
+                await anyio.sleep(0.02)
+        assert manager._provider is not None
+        process = manager._provider._process
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    try:
+        await response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+        assert process is not None and process.returncode is not None
+        assert (await collect_managed(manager, settings)).isdecimal()
+    finally:
+        await manager.close()
+        if process is not None and process.returncode is None:
+            await AcpProvider(settings)._stop_tree(process)
+
+
+@pytest.mark.asyncio
+async def test_manager_retires_process_when_settings_change(tmp_path) -> None:
+    marker = tmp_path / "started"
+    marker.touch()
+    settings = settings_for((*write_agent(tmp_path, RESTART_AGENT), str(marker)))
+    updated = settings.model_copy(update={"timeout_seconds": 20})
+    manager = AcpManager()
+    try:
+        old_agent_pid = await collect_managed(manager, settings)
+        assert manager._provider is not None
+        old_process = manager._provider._process
+        assert old_process is not None
+        default = Settings().providers[0]
+        await manager.reconcile(Settings(providers=(default, updated)))
+        assert old_process.returncode is not None
+        result = await collect_managed(manager, updated)
+        assert manager._provider is not None
+        assert manager._provider._process is not None
+        assert manager._provider._process is not old_process
+        assert result.isdecimal()
+        assert result != old_agent_pid
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_manager_close_stops_reused_process(tmp_path) -> None:
+    marker = tmp_path / "started"
+    marker.touch()
+    settings = settings_for((*write_agent(tmp_path, RESTART_AGENT), str(marker)))
+    manager = AcpManager()
+    try:
+        await collect_managed(manager, settings)
+        assert manager._provider is not None
+        process = manager._provider._process
+        assert process is not None and process.returncode is None
+        await manager.close()
+        assert process.returncode is not None
+        assert manager._provider is None
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_stream_after_token_stops_agent_before_next_request(tmp_path) -> None:
+    source = RESTART_AGENT.replace(
+        'marker.write_text(str(os.getpid()), encoding="utf-8")\n            time.sleep(60)',
+        'marker.write_text(str(os.getpid()), encoding="utf-8")\n'
+        '            print(json.dumps({"method": "session/update", "params": '
+        '{"sessionId": "test", "update": {"sessionUpdate": "agent_message_chunk", '
+        '"content": {"type": "text", "text": "x" * 2000}}}}), flush=True)\n'
+        "            time.sleep(60)",
+    )
+    marker = tmp_path / "started"
+    settings = settings_for((*write_agent(tmp_path, source), str(marker)))
+    manager = AcpManager()
+    options = TranslationOptions(model_id="agent-default", translation_profile="generic")
+    stream = manager.translate(
+        settings, text="hello", source_lang="en", target_lang="ja", options=options
+    )
+    try:
+        assert await asyncio.wait_for(anext(stream), 5)
+        assert manager._provider is not None
+        old_process = manager._provider._process
+        assert old_process is not None
+        await stream.aclose()
+        assert old_process.returncode is not None
+        result = await collect_managed(manager, settings)
+        assert result.isdecimal()
+    finally:
+        await stream.aclose()
+        await manager.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows proactor cleanup regression")
+def test_windows_interrupted_agent_closes_pipes_before_loop_shutdown(tmp_path) -> None:
+    command = write_agent(tmp_path, RESTART_AGENT)
+    marker = tmp_path / "started"
+    script = """
+import asyncio
+import gc
+import sys
+from pathlib import Path
+from app.config import ProviderSettings, TranslationOptions
+from app.providers.acp import AcpManager
+
+async def main():
+    manager = AcpManager()
+    settings = ProviderSettings(id="acp", name="ACP", kind="acp",
+                                command=(sys.executable, sys.argv[1], sys.argv[2]))
+    options = TranslationOptions(model_id="agent-default", translation_profile="generic")
+    async def translate():
+        return [chunk async for chunk in manager.translate(
+            settings, text="hello", source_lang="en", target_lang="ja", options=options)]
+    task = asyncio.create_task(translate())
+    try:
+        async with asyncio.timeout(10):
+            while not Path(sys.argv[2]).exists():
+                await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await translate()
+    finally:
+        await manager.close()
+
+asyncio.run(main(), debug=True)
+gc.collect()
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "translator_ui")
+    result = subprocess.run(
+        [sys.executable, "-W", "always::ResourceWarning", "-c", script, command[1], str(marker)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "unclosed transport" not in result.stderr
+    assert "Exception ignored" not in result.stderr
 
 
 @pytest.mark.asyncio
