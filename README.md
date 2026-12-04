@@ -127,8 +127,8 @@ the environment-variable name, such as `api_key_env = "OPENAI_COMPAT_API_KEY"`.
 
 Enabled `openai_compatible` and ACP providers are available in the UI. ACP is disabled by default.
 When enabling it, use an agent-advertised mode only when appropriate and use an array-form `command`
-for a trusted local CLI only. Each translation uses a fresh child process and the dedicated empty
-`acp-workspace` directory; TranslatorUI
+for a trusted local CLI only. Each translation uses a fresh session in a reusable child process and
+the dedicated empty `acp-workspace` directory; TranslatorUI
 offers no filesystem or terminal capability and rejects every permission request. Models and effort
 choices come from the agent's capabilities. An agent that does not expose a model selector appears
 as **Agent default** and retains its own default model. Network and authentication environment for
@@ -136,6 +136,8 @@ the ACP child process are managed separately by the selected CLI. By default the
 process-runtime variables; list any additional variable *names* in the ACP provider's `environment`
 array (never put their values in TOML). TranslatorUI runs one ACP child process at a time to avoid
 accidentally overlapping agent sessions.
+The process is stopped on application shutdown or interrupted operations. Agent-managed history and
+process state may persist between sessions.
 
 `mode = "ask"` is appropriate only when the selected agent advertises that mode (such as IBM Bob).
 Codex ACP wrappers can advertise different mode identifiers; leave `mode` unset unless the wrapper

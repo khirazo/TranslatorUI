@@ -24,7 +24,7 @@ from app.profiles import (
     ProfilesStore,
     ProfileWriteDisabledError,
 )
-from app.providers.acp import AcpProvider
+from app.providers.acp import AcpManager, AcpProvider, ManagedAcpProvider
 from app.providers.base import TranslationProvider, TranslationProviderError
 from app.providers.openai_compatible import OpenAICompatibleProvider
 from app.storage import save_text_translation
@@ -184,18 +184,28 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        if application.state.settings_store is not None:
-            await application.state.catalog_store.refresh(application.state.settings)
-        yield
+        try:
+            if application.state.settings_store is not None:
+                await application.state.catalog_store.refresh(application.state.settings)
+            yield
+        finally:
+            await application.state.acp_manager.close()
 
     app = FastAPI(lifespan=lifespan)
+    app.state.acp_manager = AcpManager()
     app.state.settings_store = SettingsStore() if settings is None else None
     app.state.settings = settings or app.state.settings_store.current()[0]
     app.state.catalog_store = ProviderCatalogStore(
-        app.state.settings, initial_catalog=settings is not None
+        app.state.settings, initial_catalog=settings is not None, acp_manager=app.state.acp_manager
     )
     app.state.profiles_store = ProfilesStore(app.state.settings)
-    app.state.provider_factory = provider_factory or provider_for_settings
+    app.state.provider_factory = provider_factory or (
+        lambda provider: (
+            ManagedAcpProvider(provider, app.state.acp_manager)
+            if provider.kind == "acp"
+            else provider_for_settings(provider)
+        )
+    )
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/", include_in_schema=False)
@@ -231,6 +241,7 @@ def create_app(
             )
         app.state.settings = configured_settings
         app.state.profiles_store = ProfilesStore(configured_settings)
+        await app.state.acp_manager.reconcile(configured_settings)
         catalog, catalog_generation = await app.state.catalog_store.refresh(configured_settings)
         return JSONResponse(
             configured_settings.provider_choices(generation, catalog, catalog_generation)

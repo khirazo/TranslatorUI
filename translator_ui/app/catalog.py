@@ -10,7 +10,7 @@ from threading import Lock
 import httpx
 
 from app.config import ModelSettings, ProviderSettings, Settings
-from app.providers.acp import AcpProvider
+from app.providers.acp import AcpManager, AcpProvider
 from app.providers.base import TranslationProviderError
 
 logger = logging.getLogger("uvicorn.error")
@@ -24,8 +24,10 @@ class ProviderCatalogStore:
         settings: Settings,
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
         initial_catalog: bool = False,
+        acp_manager: AcpManager | None = None,
     ) -> None:
         self._lock = Lock()
+        self._acp_manager = acp_manager
         self._client_factory = client_factory or (
             lambda: httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), trust_env=True)
         )
@@ -88,7 +90,11 @@ class ProviderCatalogStore:
             started = time.monotonic()
             logger.info("Refreshing ACP model catalog for provider %s.", provider.id)
             try:
-                refreshed[provider.id] = await AcpProvider(provider).discover_models()
+                refreshed[provider.id] = await (
+                    self._acp_manager.discover_models(provider)
+                    if self._acp_manager
+                    else AcpProvider(provider).discover_models()
+                )
                 logger.info(
                     "ACP model catalog for provider %s contains %d model(s) (%.1f s).",
                     provider.id,

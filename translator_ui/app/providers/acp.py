@@ -1,4 +1,4 @@
-"""ACP translation provider using a fresh, restricted stdio session per request."""
+"""ACP translation provider using a restricted stdio session per request."""
 
 from __future__ import annotations
 
@@ -39,6 +39,73 @@ _ACP_SLOT = asyncio.Semaphore(1)
 logger = logging.getLogger("uvicorn.error")
 
 
+class AcpManager:
+    """Own one initialized agent and serialize all of its operations."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._provider: AcpProvider | None = None
+        self._key: tuple[Any, ...] | None = None
+
+    async def _select(self, settings: ProviderSettings) -> AcpProvider:
+        candidate = AcpProvider(settings)
+        key = (
+            settings,
+            candidate._command(),
+            str(candidate._workspace()),
+            candidate._child_environment(),
+        )
+        if self._provider is None or self._key != key:
+            if self._provider is not None:
+                await self._provider.close()
+            candidate._reuse = True
+            self._provider, self._key = candidate, key
+        return self._provider
+
+    async def translate(self, settings: ProviderSettings, **kwargs: Any) -> AsyncIterator[str]:
+        async with self._lock:
+            provider = await self._select(settings)
+            async with contextlib.aclosing(provider.translate(**kwargs)) as stream:
+                async for chunk in stream:
+                    yield chunk
+
+    async def discover_models(self, settings: ProviderSettings) -> tuple[ModelSettings, ...]:
+        async with self._lock:
+            provider = await self._select(settings)
+            return await provider.discover_models()
+
+    async def close(self) -> None:
+        async with self._lock:
+            if self._provider is not None:
+                await self._provider.close()
+                self._provider = None
+                self._key = None
+
+    async def reconcile(self, settings: Any) -> None:
+        async with self._lock:
+            if self._provider is not None:
+                current = next(
+                    (
+                        p
+                        for p in settings.selectable_providers
+                        if p.id == self._provider._settings.id and p.kind == "acp"
+                    ),
+                    None,
+                )
+                if current != self._provider._settings:
+                    await self._provider.close()
+                    self._provider, self._key = None, None
+
+
+class ManagedAcpProvider:
+    def __init__(self, settings: ProviderSettings, manager: AcpManager) -> None:
+        self._settings = settings
+        self._manager = manager
+
+    def translate(self, **kwargs: Any) -> AsyncIterator[str]:
+        return self._manager.translate(self._settings, **kwargs)
+
+
 class AcpProvider:
     """Translate through an ACP agent without advertising filesystem or terminal tools."""
 
@@ -47,6 +114,34 @@ class AcpProvider:
         self._stderr_tasks: dict[asyncio.subprocess.Process, asyncio.Task[str]] = {}
         self._auth_methods: tuple[str, ...] = ()
         self._operation = "process startup"
+        self._process: asyncio.subprocess.Process | None = None
+        self._reuse = False
+        self._next_id = 0
+
+    def _request_id(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    async def close(self) -> None:
+        process, self._process = self._process, None
+        if process is not None:
+            await self._stop_tree(process)
+
+    async def _connection(
+        self, command: tuple[str, ...], workspace: Path
+    ) -> asyncio.subprocess.Process:
+        if self._process is not None and self._process.returncode is not None:
+            await self.close()
+        if self._process is None:
+            process = await self._start(command, workspace)
+            self._process = process
+            try:
+                logger.info("ACP provider %s: initializing agent.", self._settings.id)
+                await self._initialize(process)
+            except BaseException:
+                await self.close()
+                raise
+        return self._process
 
     async def translate(
         self,
@@ -83,10 +178,9 @@ class AcpProvider:
                         "workspace.",
                         self._settings.id,
                     )
-                    process = await self._start(command, workspace)
+                    process = await self._connection(command, workspace)
+                    completed = False
                     try:
-                        logger.info("ACP provider %s: initializing agent.", self._settings.id)
-                        await self._initialize(process)
                         logger.info(
                             "ACP provider %s: creating capability session.", self._settings.id
                         )
@@ -104,6 +198,7 @@ class AcpProvider:
                         await self._set_mode(process, session_id, created)
                         model_option = self._select_option(created.get("configOptions"), "model")
                         if model_option is None:
+                            completed = True
                             return (ModelSettings(id=ACP_DEFAULT_MODEL_ID, name="Agent default"),)
                         discovered: list[ModelSettings] = []
                         for request_id, model_id in enumerate(
@@ -131,11 +226,13 @@ class AcpProvider:
                                     effort_request_field="effort" if efforts else None,
                                 )
                             )
+                        completed = True
                         return tuple(discovered) or (
                             ModelSettings(id=ACP_DEFAULT_MODEL_ID, name="Agent default"),
                         )
                     finally:
-                        await self._stop_tree(process)
+                        if not completed or not self._reuse:
+                            await self.close()
         except TimeoutError as error:
             raise TranslationProviderError(
                 "ACP agent did not finish capability discovery within "
@@ -157,9 +254,9 @@ class AcpProvider:
         output_filter = _BoundaryOutputFilter(boundary)
 
         workspace = self._workspace()
-        process = await self._start(command, workspace)
+        process = await self._connection(command, workspace)
+        completed = False
         try:
-            await self._initialize(process)
             created = await self._request(
                 process, 2, "session/new", {"cwd": str(workspace), "mcpServers": []}
             )
@@ -175,6 +272,7 @@ class AcpProvider:
             request_id, _ = await self._set_option(
                 process, request_id, session_id, config_options, "thought_level", options.effort
             )
+            request_id = self._request_id()
             await self._send(
                 process,
                 {
@@ -187,15 +285,17 @@ class AcpProvider:
                     },
                 },
             )
-            async for chunk in self._stream_prompt(process, request_id):
+            async for chunk in self._stream_prompt(process, request_id, session_id):
                 filtered = output_filter.feed(chunk)
                 if filtered:
                     yield filtered
             final = output_filter.finish()
             if final:
                 yield final
+            completed = True
         finally:
-            await self._stop_tree(process)
+            if not completed or not self._reuse:
+                await self.close()
 
     @staticmethod
     def _workspace() -> Path:
@@ -343,6 +443,7 @@ class AcpProvider:
         method: str,
         params: dict[str, Any],
     ) -> dict[str, Any]:
+        request_id = self._request_id()
         self._operation = method
         await self._send(
             process, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
@@ -459,12 +560,17 @@ class AcpProvider:
         return tuple(values)
 
     async def _stream_prompt(
-        self, process: asyncio.subprocess.Process, request_id: int
+        self, process: asyncio.subprocess.Process, request_id: int, session_id: str
     ) -> AsyncIterator[str]:
         while True:
             message = await self._read(process)
             if "method" in message:
-                if message.get("method") == "session/update":
+                params = message.get("params")
+                if (
+                    message.get("method") == "session/update"
+                    and isinstance(params, dict)
+                    and params.get("sessionId") == session_id
+                ):
                     update = (
                         message.get("params", {}).get("update", {})
                         if isinstance(message.get("params"), dict)

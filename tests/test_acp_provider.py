@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from app.config import ProviderSettings, TranslationOptions
-from app.providers.acp import AcpProvider
+from app.providers.acp import AcpManager, AcpProvider
 from app.providers.base import TranslationProviderError
 
 FAKE_AGENT = """
@@ -36,7 +36,7 @@ for line in sys.stdin:
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
-                "params": {"update": update},
+                "params": {"sessionId": "test", "update": update},
             })
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         break
@@ -64,7 +64,7 @@ for line in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
-            "params": {"update": {
+            "params": {"sessionId": "test", "update": {
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "clean"},
             }},
@@ -115,6 +115,58 @@ def settings_for(command: tuple[str, ...], timeout_seconds: int = 10) -> Provide
     return ProviderSettings(
         id="acp", name="Test ACP", kind="acp", command=command, timeout_seconds=timeout_seconds
     )
+
+
+@pytest.mark.asyncio
+async def test_manager_reuses_process_and_isolates_sessions(tmp_path) -> None:
+    source = """
+import json, os, sys
+count = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        count += 1
+        result = {"sessionId": str(count)}
+    elif method == "session/prompt":
+        session = msg["params"]["sessionId"]
+        for sid in ("old", session):
+            print(json.dumps({"method": "session/update", "params": {"sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {
+                    "type": "text", "text": str(os.getpid()) + ":" + sid}}}}), flush=True)
+        result = {"stopReason": "end_turn"}
+    else:
+        continue
+    print(json.dumps({"id": msg["id"], "result": result}), flush=True)
+"""
+    settings = settings_for(write_agent(tmp_path, source))
+    manager = AcpManager()
+    options = TranslationOptions(model_id="agent-default", translation_profile="generic")
+    try:
+        outputs = []
+        for _ in range(2):
+            outputs.append(
+                "".join(
+                    [
+                        chunk
+                        async for chunk in manager.translate(
+                            settings,
+                            text="hello",
+                            source_lang="en",
+                            target_lang="ja",
+                            options=options,
+                        )
+                    ]
+                )
+            )
+        first_pid, first_session = outputs[0].split(":")
+        second_pid, second_session = outputs[1].split(":")
+        assert first_pid == second_pid
+        assert (first_session, second_session) == ("1", "2")
+    finally:
+        await manager.close()
 
 
 def test_acp_provider_uses_the_tracked_workspace() -> None:
