@@ -34,7 +34,7 @@ or copy credentials from it into source code, logs, or documentation.
 ## Local services
 
 Use the start wrappers and uv for local service execution. The FastAPI service health endpoint is
-`http://localhost:4568/health`. See `work/DESIGN-CHECKPOINT.md` for the implementation contract.
+`http://localhost:4568/health`.
 
 ## Local-only instructions
 
